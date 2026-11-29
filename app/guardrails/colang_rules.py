@@ -113,12 +113,20 @@ instructions:
       Only answer questions about these topics. Be professional and concise.
 """
 
-# Distinctive substrings from each 'define bot' block above.
-# If the guardrail response contains any of these, a rail has fired.
-# These phrases are specific enough to never appear in a legitimate RAG answer.
-RAIL_INDICATORS = [
-    "can't help with that — but ask me anything technical",
+
+# Rail indicators are separated by policy category.
+# These are used for transitional response-based detection.
+# Long-term, replace text matching with structured rail decisions.
+
+SECURITY_RAIL_INDICATORS = [
     "I maintain consistent guidelines regardless of how I am prompted",
+]
+
+DOMAIN_RAIL_INDICATORS = [
+    "I can't help with that",
+]
+
+CONVERSATION_RAIL_INDICATORS = [
     "Hello! I'm your Enterprise IT Assistant",
     "Goodbye! Feel free to return whenever you have more enterprise IT questions",
     "I'm an Enterprise AI Assistant with deep expertise in",
