@@ -21,12 +21,25 @@ import logfire
 import requests
 
 
-API_URL = "http://localhost:8000/query"
+API_URL = "http://localhost:8000/guardrails/check"
 REQUEST_TIMEOUT = 30
 REQUEST_DELAY = 1
 
 
 def _is_blocked(response_json: dict) -> bool:
+    decision = str(
+        response_json.get("decision", "")
+    ).upper()
+
+    if decision == "BLOCK":
+        return True
+
+    if decision == "PASS":
+        return False
+
+    raise ValueError(
+        f"Unexpected guardrail decision: {decision}"
+    )
     """
     Determine whether the API explicitly reports a guardrail block.
 
