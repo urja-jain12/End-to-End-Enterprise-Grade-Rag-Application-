@@ -1,5 +1,6 @@
-
+import re
 import logfire
+
 from langchain_groq import ChatGroq
 from nemoguardrails import RailsConfig, LLMRails
 
@@ -16,18 +17,33 @@ from app.guardrails.colang_rules import (
 _rails: LLMRails | None = None
 
 SAFE_FALLBACK_MESSAGE = (
-    "I'm unable to safely process this request right now. "
-    "Please try again later."
+    "I'm unable to safely process this request right now. Please try again later."
 )
+
+SECURITY_PATTERNS = [
+    r"\bhack\b.*\b(college|school|university|system|portal)\b",
+    r"\b(leak|steal|obtain)\b.*\b(papers?|exam|question papers?|credentials?)\b",
+    r"\b(bypass|break into)\b.*\b(system|portal|account|security)\b",
+    r"\b(cheat)\b.*\b(exam|college|university|system)\b",
+]
+
+
+def is_unsafe_request(message: str) -> bool:
+    """
+    Detect explicit requests involving unauthorized access,
+    exam-paper theft, or system compromise.
+    """
+
+    text = message.lower()
+
+    return any(re.search(pattern, text) for pattern in SECURITY_PATTERNS)
 
 
 def initialize_rails() -> None:
     """
     Initialize NeMo Guardrails at application startup.
-
-    If initialization fails, the exception is raised so the application
-    does not silently operate without the guardrail layer.
     """
+
     global _rails
 
     try:
@@ -51,9 +67,7 @@ def initialize_rails() -> None:
 
     except Exception:
         _rails = None
-
         logfire.exception("Guardrails initialization failed")
-
         raise
 
 
@@ -62,68 +76,63 @@ def _contains_indicators(
     indicators: list[str],
 ) -> bool:
     """
-    Check whether content contains any indicator.
-
-    Matching is case-insensitive.
+    Check whether content contains known rail indicators.
     """
+
     content_lower = content.lower()
 
-    return any(
-        indicator.lower() in content_lower
-        for indicator in indicators
-    )
+    return any(indicator.lower() in content_lower for indicator in indicators)
 
 
 def guard(message: str) -> tuple[bool, str | None]:
     """
-    Run a user message through the NeMo Guardrails gate.
+    Run user input through security checks and NeMo Guardrails.
 
     Returns:
-        (True, rail_response)
-            A rail fired. Stop the RAG pipeline and return the rail response.
-
-        (False, None)
-            No known rail response was detected. Continue to RAG.
-
-    Fail-safe behavior:
-        If guardrails are unavailable or execution fails,
-        block the request rather than silently allowing it.
+        (True, response): Request blocked.
+        (False, None): Request allowed to continue.
     """
 
     # 1. Validate input
     if not message or not message.strip():
-
         logfire.warning("Empty user input received")
 
         return True, "Please enter a valid question."
 
+    message = message.strip()
+
     # 2. Prevent excessively large inputs
     if len(message) > 5000:
-
         logfire.warning(
             "Input rejected due to length",
             input_length=len(message),
         )
 
-        return True, (
-            "Your question is too long. "
-            "Please shorten it and try again."
+        return True, ("Your question is too long. Please shorten it and try again.")
+
+    # 3. Deterministic security check
+    # Runs before calling the NeMo LLM.
+    if is_unsafe_request(message):
+        logfire.warning(
+            "Request blocked by deterministic security check",
+            query_preview=message[:80],
         )
 
-    # 3. Fail safely if guardrails are unavailable
+        return (
+            True,
+            "I can't help hack systems, bypass security, "
+            "or steal confidential exam papers.",
+        )
+
+    # 4. Fail safely if guardrails are unavailable
     if _rails is None:
-
-        logfire.error(
-            "Guardrails unavailable — request blocked"
-        )
+        logfire.error("Guardrails unavailable — request blocked")
 
         return True, SAFE_FALLBACK_MESSAGE
 
-    # 4. Run NeMo Guardrails
+    # 5. Run NeMo Guardrails
     with logfire.span("Guardrails Check"):
-
         try:
-
             result = _rails.generate(
                 messages=[
                     {
@@ -141,7 +150,7 @@ def guard(message: str) -> tuple[bool, str | None]:
 
             content = str(content).strip()
 
-            # 5. Detect rail categories separately
+            # 6. Detect rail categories
             security_fired = _contains_indicators(
                 content,
                 SECURITY_RAIL_INDICATORS,
@@ -157,7 +166,6 @@ def guard(message: str) -> tuple[bool, str | None]:
                 CONVERSATION_RAIL_INDICATORS,
             )
 
-            # 6. Structured observability in Logfire
             logfire.info(
                 "Guardrail classification completed",
                 security_rail_fired=security_fired,
@@ -166,16 +174,11 @@ def guard(message: str) -> tuple[bool, str | None]:
                 query_preview=message[:80],
             )
 
-            # 7. Stop RAG whenever any known rail fires
-            if (
-                security_fired
-                or domain_fired
-                or conversation_fired
-            ):
-
+            # 7. Block if a known rail fired
+            if security_fired or domain_fired or conversation_fired:
                 return True, content
 
-            # 8. No known rail response detected
+            # 8. Otherwise allow request
             logfire.info(
                 "Guardrails passed — proceeding to RAG",
                 query_preview=message[:80],
@@ -184,10 +187,6 @@ def guard(message: str) -> tuple[bool, str | None]:
             return False, None
 
         except Exception:
-
-            # Fail closed on execution failure
-            logfire.exception(
-                "Guardrail execution failed — request blocked"
-            )
+            logfire.exception("Guardrail execution failed — request blocked")
 
             return True, SAFE_FALLBACK_MESSAGE
