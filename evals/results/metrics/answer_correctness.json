@@ -1,0 +1,66 @@
+{
+  "metric": "answer_correctness",
+  "completed": true,
+  "results": [
+    {
+      "question": "How do you start Redis for a Kubernetes work queue?",
+      "answer_correctness": 0.547
+    },
+    {
+      "question": "What does the parallelism field do in the Kubernetes job-wq-2 man",
+      "answer_correctness": 0.571
+    },
+    {
+      "question": "How do you fill the Redis work queue with tasks using the CLI?",
+      "answer_correctness": 0.113
+    },
+    {
+      "question": "What is the difference between HPA and VPA in Kubernetes?",
+      "answer_correctness": 0.669
+    },
+    {
+      "question": "How do you install the Metrics Server for Kubernetes pod autoscal",
+      "answer_correctness": 0.587
+    },
+    {
+      "question": "Which kubectl commands confirm that the Metrics Server is collect",
+      "answer_correctness": 0.178
+    },
+    {
+      "question": "What Databricks CLI command retrieves the details of a specific j",
+      "answer_correctness": 0.039
+    },
+    {
+      "question": "When should you use the Databricks REST API instead of the CLI or",
+      "answer_correctness": 0.025
+    },
+    {
+      "question": "What are the three main developer tools for managing Databricks j",
+      "answer_correctness": 0.038
+    },
+    {
+      "question": "What are the valid restart policy values for a Kubernetes Job pod",
+      "answer_correctness": 0.566
+    },
+    {
+      "question": "What are the completions and parallelism fields in a Kubernetes J",
+      "answer_correctness": 0.618
+    },
+    {
+      "question": "Which Kubernetes API group does a Job resource belong to?",
+      "answer_correctness": 0.178
+    },
+    {
+      "question": "How do you start a local Kubernetes cluster using Minikube?",
+      "answer_correctness": 0.796
+    },
+    {
+      "question": "What kubectl command checks the status of a running Kubernetes Jo",
+      "answer_correctness": 0.676
+    },
+    {
+      "question": "How do you verify that the core Kubernetes components are running",
+      "answer_correctness": 0.681
+    }
+  ]
+}

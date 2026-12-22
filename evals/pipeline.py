@@ -1,123 +1,363 @@
 """
-Phase 1 — Live Pipeline.
-Calls the running FastAPI /query endpoint for each golden sample.
-Captures: actual_response (truncated to 300 chars), actual_contexts (from sources),
-and actual_tools_called (detected from thought_process).
+Phase 1 — Live RAG pipeline evaluation.
+
+Calls FastAPI /query for every golden sample.
+Stores only real API contexts and never substitutes
+ground-truth relevant_contexts for missing retrieval results.
 """
 
-import time
 import copy
 import json
 import os
-import requests
+import time
+import uuid
+from pathlib import Path
+
 import logfire
-
-API_URL = "http://localhost:8000/query"
-RESPONSE_TRUNCATE = 300
-DELAY_BETWEEN_CALLS = 10  # seconds — stays within Groq RPM on the main key
-REQUEST_TIMEOUT = 120  # seconds — guardrails + LangGraph + Groq can take >60s
+import requests
 
 
-def detect_tool(thought_process: list) -> str:
-    """
-    Maps the thought_process list from /query response to a tool name.
-    Planner sets:  'Intent: Technical' + 'Search Term: ...' → retrieve_documents
-                   'Intent: Conversational/Memory'           → direct_answer
-    main.py sets:  'Intent: Guardrails Fired'                → guardrails
-    """
-    joined = " ".join(thought_process).lower()
-    if "guardrails fired" in joined:
+API_URL = os.getenv("RAG_API_URL", "http://localhost:8000/query").rstrip("/")
+
+DELAY_BETWEEN_CALLS = float(os.getenv("EVAL_REQUEST_DELAY", "1"))
+
+REQUEST_TIMEOUT = (5, 120)
+
+
+def _normalize_thought_process(value) -> str:
+    if isinstance(value, str):
+        return value.lower()
+
+    if isinstance(value, (list, tuple)):
+        return " ".join(str(item) for item in value).lower()
+
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False).lower()
+
+    return str(value).lower()
+
+
+def detect_tool(thought_process) -> str:
+    text = _normalize_thought_process(thought_process)
+
+    if "guardrails fired" in text:
         return "guardrails"
-    if (
-        "intent: technical" in joined
-        or "search term:" in joined
-        or "context retrieved" in joined
+
+    if any(
+        token in text
+        for token in (
+            "intent: technical",
+            "search term:",
+            "context retrieved",
+            "retrieve_documents",
+            "retrieval:",
+        )
     ):
         return "retrieve_documents"
-    if "conversational" in joined or "memory" in joined:
+
+    if any(
+        token in text
+        for token in (
+            "conversational",
+            "memory",
+            "direct_answer",
+        )
+    ):
         return "direct_answer"
+
     return "unknown"
 
 
-def run_pipeline(golden_dataset: dict, progress_callback=None) -> dict:
-    """
-    Enriches each rag_sample in golden_dataset with live API results.
-    Returns a deep copy with actual_response, actual_contexts, actual_tools_called filled.
-    progress_callback(i, total, question, stage, response="") is called per step.
-    """
+def _normalize_contexts(sources) -> list:
+    if sources is None:
+        return []
+
+    if not isinstance(sources, list):
+        raise ValueError("Backend 'sources' must be a list or null.")
+
+    contexts = []
+
+    for source in sources:
+        if isinstance(source, str):
+            content = source.strip()
+
+        elif isinstance(source, dict):
+            content = (
+                source.get("text")
+                or source.get("content")
+                or source.get("page_content")
+                or ""
+            )
+            content = str(content).strip()
+
+        else:
+            content = str(source).strip()
+
+        if content:
+            contexts.append(content)
+
+    return contexts
+
+
+def _notify(progress_callback, *args):
+    if progress_callback:
+        try:
+            progress_callback(*args)
+        except Exception:
+            logfire.exception("Pipeline progress callback failed")
+
+
+def run_pipeline(
+    golden_dataset: dict,
+    progress_callback=None,
+    save_path=None,
+) -> dict:
+
+    if not isinstance(golden_dataset, dict):
+        raise ValueError("Golden dataset must be a JSON object.")
+
+    original_samples = golden_dataset.get("rag_samples")
+
+    if not isinstance(original_samples, list) or not original_samples:
+        raise ValueError("Golden dataset must contain a non-empty rag_samples list.")
+
+    # Validate all samples before making API calls.
+    for index, sample in enumerate(original_samples):
+        if not isinstance(sample, dict):
+            raise ValueError(f"rag_samples[{index}] must be an object.")
+
+        if not isinstance(sample.get("question"), str):
+            raise ValueError(f"rag_samples[{index}] is missing a string question.")
+
+        if not isinstance(sample.get("reference"), str):
+            raise ValueError(f"rag_samples[{index}] is missing a string reference.")
+
+        if not isinstance(sample.get("expected_tools"), list):
+            raise ValueError(f"rag_samples[{index}] expected_tools must be a list.")
+
     dataset = copy.deepcopy(golden_dataset)
     samples = dataset["rag_samples"]
-    n = len(samples)
 
-    with logfire.span("🚀 Eval Phase 1 — Live Pipeline", total_samples=n):
-        for i, sample in enumerate(samples):
-            question = sample["question"]
+    run_id = uuid.uuid4().hex[:12]
 
-            if progress_callback:
-                progress_callback(i, n, question, "calling")
+    total = len(samples)
+    successful = 0
+    failed = 0
 
-            with logfire.span(
-                f"📤 Live Query {i + 1}/{n}",
-                question=question[:80],
-                domain=sample.get("domain", ""),
-            ):
+    with requests.Session() as session:
+        with logfire.span(
+            "Eval Phase 1 — Live Pipeline",
+            total_samples=total,
+            run_id=run_id,
+        ):
+            for i, sample in enumerate(samples):
+                question = sample["question"].strip()
+
+                sample.update(
+                    {
+                        "actual_response": "",
+                        "actual_contexts": [],
+                        "actual_tools_called": ["unknown"],
+                        "pipeline_status": "pending",
+                        "pipeline_error": None,
+                        "pipeline_http_status": None,
+                    }
+                )
+
+                if not question:
+                    sample["pipeline_status"] = "failed"
+                    sample["pipeline_error"] = "Question is empty."
+
+                    failed += 1
+
+                    _notify(
+                        progress_callback,
+                        i,
+                        total,
+                        question,
+                        "failed",
+                        "",
+                    )
+
+                    continue
+
+                _notify(
+                    progress_callback,
+                    i,
+                    total,
+                    question,
+                    "calling",
+                )
+
                 try:
-                    resp = requests.post(
+                    response = session.post(
                         API_URL,
-                        json={"q": question, "thread_id": f"eval_run_{i}"},
+                        json={
+                            "q": question,
+                            "thread_id": (f"eval_{run_id}_{sample.get('id', i)}"),
+                        },
                         timeout=REQUEST_TIMEOUT,
                     )
-                    resp.raise_for_status()
-                    data = resp.json()
 
-                    raw_answer = data.get("answer") or ""
+                    sample["pipeline_http_status"] = response.status_code
+
+                    response.raise_for_status()
+
+                    try:
+                        data = response.json()
+
+                    except ValueError as exc:
+                        raise ValueError(
+                            "Backend returned non-JSON response: " + response.text[:300]
+                        ) from exc
+
+                    if not isinstance(data, dict):
+                        raise ValueError("Backend response must be a JSON object.")
+
+                    if str(data.get("status", "")).strip().lower() == "error":
+                        raise RuntimeError(
+                            "Backend reported an internal error: "
+                            + str(
+                                data.get(
+                                    "answer",
+                                    "No error detail",
+                                )
+                            )[:300]
+                        )
+
+                    answer = data.get("answer")
+
+                    if not isinstance(answer, str) or not answer.strip():
+                        raise ValueError("Backend returned an empty/missing answer.")
+
+                    contexts = _normalize_contexts(data.get("sources"))
+
                     thought_process = data.get("thought_process") or []
-                    sources = data.get("sources") or []
 
-                    sample["actual_response"] = raw_answer[:RESPONSE_TRUNCATE]
-                    sample["actual_contexts"] = sources[:5]
+                    sample["actual_response"] = answer.strip()
+                    sample["actual_contexts"] = contexts
+
                     sample["actual_tools_called"] = [detect_tool(thought_process)]
 
+                    sample["pipeline_status"] = "success"
+
+                    successful += 1
+
                     logfire.info(
-                        "✅ Response captured",
-                        tool=sample["actual_tools_called"][0],
-                        response_chars=len(raw_answer),
-                        context_chunks=len(sources),
+                        "Live response captured",
+                        sample_id=sample.get("id", i),
+                        response_chars=len(answer),
+                        context_chunks=len(contexts),
+                        detected_tool=(sample["actual_tools_called"][0]),
                     )
 
-                except requests.exceptions.ConnectionError:
+                except requests.exceptions.Timeout as exc:
+                    sample["pipeline_status"] = "failed"
+                    sample["pipeline_error"] = f"Request timed out: {exc}"
+
+                    failed += 1
+
+                    logfire.warning(
+                        "Live RAG request timed out",
+                        sample_id=sample.get("id", i),
+                    )
+
+                except requests.exceptions.RequestException as exc:
+                    sample["pipeline_status"] = "failed"
+                    sample["pipeline_error"] = str(exc)
+
+                    failed += 1
+
                     logfire.error(
-                        "❌ Cannot reach FastAPI — is the app running on :8000?"
+                        "Live RAG API request failed",
+                        sample_id=sample.get("id", i),
+                        error=str(exc),
                     )
-                    sample["actual_response"] = ""
-                    sample["actual_contexts"] = sample.get("relevant_contexts", [])
-                    sample["actual_tools_called"] = ["unknown"]
 
-                except Exception as e:
-                    logfire.error(f"❌ Query failed: {e}")
-                    sample["actual_response"] = ""
-                    sample["actual_contexts"] = sample.get("relevant_contexts", [])
-                    sample["actual_tools_called"] = ["unknown"]
+                except Exception as exc:
+                    sample["pipeline_status"] = "failed"
+                    sample["pipeline_error"] = str(exc)
 
-            if progress_callback:
-                progress_callback(i, n, question, "done", sample["actual_response"])
+                    failed += 1
 
-            if i < n - 1:
-                time.sleep(DELAY_BETWEEN_CALLS)
+                    logfire.exception(
+                        "Live RAG sample failed",
+                        sample_id=sample.get("id", i),
+                    )
+
+                _notify(
+                    progress_callback,
+                    i,
+                    total,
+                    question,
+                    ("done" if sample["pipeline_status"] == "success" else "failed"),
+                    sample["actual_response"],
+                )
+
+                if DELAY_BETWEEN_CALLS > 0 and i < total - 1:
+                    time.sleep(DELAY_BETWEEN_CALLS)
+
+    dataset["pipeline_summary"] = {
+        "run_id": run_id,
+        "total": total,
+        "successful": successful,
+        "failed": failed,
+        "api_url": API_URL,
+    }
+
+    if save_path is None:
+        save_path = (
+            Path(__file__).resolve().parent / "results" / "live_pipeline_results.json"
+        )
+
+    save_results(dataset, save_path)
+
+    logfire.info(
+        "Live pipeline completed",
+        total=total,
+        successful=successful,
+        failed=failed,
+        saved_to=str(save_path),
+    )
 
     return dataset
 
 
-def save_results(dataset: dict, path: str) -> None:
-    with open(path, "w") as f:
-        json.dump(dataset, f, indent=2)
+def save_results(dataset: dict, path) -> None:
+
+    output_path = Path(path)
+
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    with output_path.open(
+        "w",
+        encoding="utf-8",
+    ) as file:
+        json.dump(
+            dataset,
+            file,
+            indent=2,
+            ensure_ascii=False,
+        )
 
 
-# def load_golden_dataset() -> dict:
-#     golden_path = os.path.join(os.path.dirname(__file__), "golden_dataset.json")
-#     with open(golden_path, "r", encoding="utf-8") as f:
-#         return json.load(f)
 def load_golden_dataset() -> dict:
-    golden_path = os.path.join(os.path.dirname(__file__), "golden_dataset.json")
-    with open(golden_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+
+    golden_path = Path(__file__).resolve().parent / "golden_dataset.json"
+
+    if not golden_path.is_file():
+        raise FileNotFoundError(f"Golden dataset not found: {golden_path}")
+
+    with golden_path.open(
+        "r",
+        encoding="utf-8",
+    ) as file:
+        dataset = json.load(file)
+
+    if not isinstance(dataset, dict):
+        raise ValueError("golden_dataset.json must contain a JSON object.")
+
+    return dataset

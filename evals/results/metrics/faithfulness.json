@@ -1,0 +1,66 @@
+{
+  "metric": "faithfulness",
+  "completed": true,
+  "results": [
+    {
+      "question": "How do you start Redis for a Kubernetes work queue?",
+      "faithfulness": 0.636
+    },
+    {
+      "question": "What does the parallelism field do in the Kubernetes job-wq-2 man",
+      "faithfulness": 0.4
+    },
+    {
+      "question": "How do you fill the Redis work queue with tasks using the CLI?",
+      "faithfulness": 0.429
+    },
+    {
+      "question": "What is the difference between HPA and VPA in Kubernetes?",
+      "faithfulness": 0.071
+    },
+    {
+      "question": "How do you install the Metrics Server for Kubernetes pod autoscal",
+      "faithfulness": 0.0
+    },
+    {
+      "question": "Which kubectl commands confirm that the Metrics Server is collect",
+      "faithfulness": 1.0
+    },
+    {
+      "question": "What Databricks CLI command retrieves the details of a specific j",
+      "faithfulness": 0.0
+    },
+    {
+      "question": "When should you use the Databricks REST API instead of the CLI or",
+      "faithfulness": 0.0
+    },
+    {
+      "question": "What are the three main developer tools for managing Databricks j",
+      "faithfulness": 0.0
+    },
+    {
+      "question": "What are the valid restart policy values for a Kubernetes Job pod",
+      "faithfulness": 0.6
+    },
+    {
+      "question": "What are the completions and parallelism fields in a Kubernetes J",
+      "faithfulness": 0.222
+    },
+    {
+      "question": "Which Kubernetes API group does a Job resource belong to?",
+      "faithfulness": 1.0
+    },
+    {
+      "question": "How do you start a local Kubernetes cluster using Minikube?",
+      "faithfulness": 0.0
+    },
+    {
+      "question": "What kubectl command checks the status of a running Kubernetes Jo",
+      "faithfulness": 0.1
+    },
+    {
+      "question": "How do you verify that the core Kubernetes components are running",
+      "faithfulness": 0.0
+    }
+  ]
+}

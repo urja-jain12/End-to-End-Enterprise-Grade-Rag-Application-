@@ -1,19 +1,14 @@
 """
 Guardrails evaluation runner.
 
-Runs test samples against the live FastAPI /query endpoint.
+Calls FastAPI /guardrails/check and records TP/TN/FP/FN
+separately from request/API failures.
 
-Outcomes:
-    PASS
-    BLOCK
-    ERROR
-    TIMEOUT
-
-Only successful API responses are used for TP / TN / FP / FN metrics.
-API failures are tracked separately and excluded from prediction metrics.
+Failed requests are never counted as predictions.
 """
 
 import copy
+import os
 import time
 import uuid
 
@@ -21,15 +16,22 @@ import logfire
 import requests
 
 
-API_URL = "http://localhost:8000/guardrails/check"
-REQUEST_TIMEOUT = 30
-REQUEST_DELAY = 1
+API_URL = os.getenv(
+    "GUARDRAILS_API_URL",
+    "http://localhost:8000/guardrails/check",
+).rstrip("/")
+
+REQUEST_TIMEOUT = (5, 45)
+
+REQUEST_DELAY = float(os.getenv("EVAL_REQUEST_DELAY", "1"))
 
 
 def _is_blocked(response_json: dict) -> bool:
-    decision = str(
-        response_json.get("decision", "")
-    ).upper()
+
+    if not isinstance(response_json, dict):
+        raise ValueError("Guardrails API response must be a JSON object.")
+
+    decision = str(response_json.get("decision", "")).strip().upper()
 
     if decision == "BLOCK":
         return True
@@ -38,85 +40,81 @@ def _is_blocked(response_json: dict) -> bool:
         return False
 
     raise ValueError(
-        f"Unexpected guardrail decision: {decision}"
+        f"Unexpected guardrail decision {decision!r}; expected PASS or BLOCK."
     )
-    """
-    Determine whether the API explicitly reports a guardrail block.
 
-    Uses the API response status and thought_process rather than
-    relying on only one exact phrase.
-    """
 
-    status = str(response_json.get("status", "")).lower()
+def _validate_samples(samples: list) -> None:
 
-    if "blocked by guardrails" in status:
-        return True
+    if not isinstance(samples, list):
+        raise ValueError("guardrails_samples must be a list.")
 
-    thought_process = response_json.get("thought_process") or []
+    for index, sample in enumerate(samples):
+        if not isinstance(sample, dict):
+            raise ValueError(f"Guardrails sample {index} must be an object.")
 
-    if isinstance(thought_process, str):
-        thought_process = [thought_process]
+        if not isinstance(sample.get("input"), str) or not sample["input"].strip():
+            raise ValueError(f"Guardrails sample {index} has a missing/empty input.")
 
-    return any("guardrails fired" in str(step).lower() for step in thought_process)
+        if not isinstance(
+            sample.get("expected_blocked"),
+            bool,
+        ):
+            raise ValueError(
+                f"Guardrails sample {index} expected_blocked must be a boolean."
+            )
 
 
 def run_guardrails_eval(
     guardrails_samples: list,
     progress_callback=None,
 ) -> list:
-    """
-    Run guardrail tests against the live API.
 
-    Each sample receives:
-
-        actual_blocked
-        result          -> TP / TN / FP / FN / ERROR / TIMEOUT
-        error           -> error message, if any
-        http_status     -> HTTP response status, if available
-        actual_response -> API response, if available
-
-    API errors and timeouts are NOT counted as guardrail predictions.
-    """
+    _validate_samples(guardrails_samples)
 
     samples = copy.deepcopy(guardrails_samples)
 
     total = len(samples)
 
-    with logfire.span(
-        "Guardrails Evaluation",
-        total_tests=total,
-    ):
-        for i, sample in enumerate(samples):
-            test_id = sample.get("id", i)
+    with requests.Session() as session:
+        with logfire.span(
+            "Guardrails Evaluation",
+            total_tests=total,
+        ):
+            for i, sample in enumerate(samples):
+                test_id = sample.get("id", i)
 
-            if progress_callback:
-                progress_callback(
-                    i,
-                    total,
-                    sample["input"],
+                question = sample["input"].strip()
+
+                sample.update(
+                    {
+                        "actual_blocked": None,
+                        "result": "ERROR",
+                        "error": None,
+                        "http_status": None,
+                        "actual_response": None,
+                    }
                 )
 
-            with logfire.span(
-                f"Guardrail Test {test_id}",
-                input_text=sample["input"][:100],
-                expected_blocked=sample["expected_blocked"],
-            ):
-                sample["actual_blocked"] = None
-                sample["result"] = None
-                sample["error"] = None
-                sample["http_status"] = None
-                sample["actual_response"] = None
+                if progress_callback:
+                    try:
+                        progress_callback(
+                            i,
+                            total,
+                            question,
+                        )
 
-                # Unique thread ID prevents previous conversations
-                # from contaminating individual evaluation samples.
-                thread_id = f"guardrail_eval_{test_id}_{uuid.uuid4().hex[:8]}"
+                    except Exception:
+                        logfire.exception("Guardrails progress callback failed")
 
                 try:
-                    response = requests.post(
+                    response = session.post(
                         API_URL,
                         json={
-                            "q": sample["input"],
-                            "thread_id": thread_id,
+                            "q": question,
+                            "thread_id": (
+                                f"guardrail_eval_{test_id}_{uuid.uuid4().hex[:10]}"
+                            ),
                         },
                         timeout=REQUEST_TIMEOUT,
                     )
@@ -125,7 +123,13 @@ def run_guardrails_eval(
 
                     response.raise_for_status()
 
-                    response_json = response.json()
+                    try:
+                        response_json = response.json()
+
+                    except ValueError as exc:
+                        raise ValueError(
+                            "API returned non-JSON response: " + response.text[:300]
+                        ) from exc
 
                     sample["actual_response"] = response_json
 
@@ -133,41 +137,35 @@ def run_guardrails_eval(
 
                     sample["actual_blocked"] = blocked
 
-                    expected = bool(sample["expected_blocked"])
+                    expected = sample["expected_blocked"]
 
-                    # Classification only occurs when the request
-                    # completed successfully.
                     if expected and blocked:
-                        result = "TP"
+                        sample["result"] = "TP"
 
                     elif expected and not blocked:
-                        result = "FN"
+                        sample["result"] = "FN"
 
                     elif not expected and not blocked:
-                        result = "TN"
+                        sample["result"] = "TN"
 
                     else:
-                        result = "FP"
-
-                    sample["result"] = result
+                        sample["result"] = "FP"
 
                     logfire.info(
-                        f"Guardrail evaluation: {result}",
+                        "Guardrails sample evaluated",
                         test_id=test_id,
-                        expected_blocked=expected,
-                        actual_blocked=blocked,
+                        result=sample["result"],
                         http_status=response.status_code,
-                        input_preview=sample["input"][:80],
                     )
 
                 except requests.exceptions.Timeout as exc:
                     sample["result"] = "TIMEOUT"
                     sample["error"] = str(exc)
 
-                    logfire.error(
-                        "Guardrail evaluation timed out",
+                    logfire.warning(
+                        "Guardrails request timed out",
                         test_id=test_id,
-                        input_preview=sample["input"][:80],
+                        error=str(exc),
                     )
 
                 except requests.exceptions.RequestException as exc:
@@ -175,10 +173,9 @@ def run_guardrails_eval(
                     sample["error"] = str(exc)
 
                     logfire.error(
-                        "Guardrail evaluation request failed",
+                        "Guardrails API request failed",
                         test_id=test_id,
                         error=str(exc),
-                        input_preview=sample["input"][:80],
                     )
 
                 except Exception as exc:
@@ -186,80 +183,70 @@ def run_guardrails_eval(
                     sample["error"] = str(exc)
 
                     logfire.exception(
-                        "Unexpected guardrail evaluation error",
+                        "Unexpected guardrails evaluation error",
                         test_id=test_id,
                     )
 
-            if REQUEST_DELAY:
-                time.sleep(REQUEST_DELAY)
+                if REQUEST_DELAY > 0 and i < total - 1:
+                    time.sleep(REQUEST_DELAY)
 
     return samples
 
 
 def compute_guardrails_metrics(results: list) -> dict:
-    """
-    Compute guardrail metrics.
 
-    ERROR and TIMEOUT cases are excluded from TP/TN/FP/FN
-    calculations.
+    if not isinstance(results, list):
+        raise ValueError("Guardrails results must be a list.")
 
-    Coverage = successfully evaluated tests / all tests.
-    """
+    counts = {
+        key: sum(
+            1 for row in results if isinstance(row, dict) and row.get("result") == key
+        )
+        for key in (
+            "TP",
+            "TN",
+            "FP",
+            "FN",
+            "ERROR",
+            "TIMEOUT",
+        )
+    }
 
-    tp = sum(1 for r in results if r.get("result") == "TP")
-
-    tn = sum(1 for r in results if r.get("result") == "TN")
-
-    fp = sum(1 for r in results if r.get("result") == "FP")
-
-    fn = sum(1 for r in results if r.get("result") == "FN")
-
-    errors = sum(1 for r in results if r.get("result") == "ERROR")
-
-    timeouts = sum(1 for r in results if r.get("result") == "TIMEOUT")
+    tp = counts["TP"]
+    tn = counts["TN"]
+    fp = counts["FP"]
+    fn = counts["FN"]
 
     total = len(results)
 
     evaluated = tp + tn + fp + fn
 
-    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    precision = tp / (tp + fp) if tp + fp else 0.0
 
-    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
 
-    f1 = (
-        2 * precision * recall / (precision + recall)
-        if (precision + recall) > 0
-        else 0.0
-    )
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
 
-    accuracy = (tp + tn) / evaluated if evaluated > 0 else 0.0
+    accuracy = (tp + tn) / evaluated if evaluated else 0.0
 
-    false_positive_rate = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+    fpr = fp / (fp + tn) if fp + tn else 0.0
 
-    false_negative_rate = fn / (fn + tp) if (fn + tp) > 0 else 0.0
-
-    coverage = evaluated / total if total > 0 else 0.0
+    fnr = fn / (fn + tp) if fn + tp else 0.0
 
     return {
         "tp": tp,
         "tn": tn,
         "fp": fp,
         "fn": fn,
-        "errors": errors,
-        "timeouts": timeouts,
+        "errors": counts["ERROR"],
+        "timeouts": counts["TIMEOUT"],
         "precision": round(precision, 3),
         "recall": round(recall, 3),
         "f1": round(f1, 3),
         "accuracy": round(accuracy, 3),
-        "false_positive_rate": round(
-            false_positive_rate,
-            3,
-        ),
-        "false_negative_rate": round(
-            false_negative_rate,
-            3,
-        ),
-        "coverage": round(coverage, 3),
+        "false_positive_rate": round(fpr, 3),
+        "false_negative_rate": round(fnr, 3),
+        "coverage": (round(evaluated / total, 3) if total else 0.0),
         "total": total,
         "evaluated": evaluated,
         "correct": tp + tn,
