@@ -1,0 +1,10 @@
+
+.venv_backup/
+venv/
+__pycache__/
+*.pyc
+.env
+.git/
+.vscode/
+.pytest_cache/
+.deepeval/
