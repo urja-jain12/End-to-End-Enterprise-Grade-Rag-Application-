@@ -1,87 +1,96 @@
-# import os
-# from dotenv import load_dotenv
-
-# # Load environment variables
-# load_dotenv()
-
-
-# class Settings:
-#     # --- GEMINI EMBEDDINGS ---
-#     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-
-#     # --- VECTOR DB (QDRANT) ---
-#     QDRANT_URL = os.getenv("QDRANT_URL")
-#     QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
-#     QDRANT_COLLECTION = "enterprise_rag"
-
-#     # --- REASONING ENGINE (GROQ) ---
-#     GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-#     GROQ_MODEL = "openai/gpt-oss-120b"
-#     GROQ_FALLBACK_API_KEY = os.getenv("GROQ_FALLBACK_API_KEY")
-
-#     # --- LLM GATEWAY (PORTKEY) ---
-#     PORTKEY_API_KEY = os.getenv("PORTKEY_API_KEY")
-#     GROQ_SLUG = "rag"  # primary: @rag/llama-3.3-70b-versatile
-#     GROQ_SLUG_2 = "brag"  # fallback: @brag/llama-3.1-8b-instant
-#     PORTKEY_CONFIG_ID = os.getenv("PORTKEY_CONFIG_ID")
-#     # --- OBSERVABILITY ---
-#     LANGSMITH_TRACING = os.getenv("LANGSMITH_TRACING", "true")
-#     LANGSMITH_API_KEY = os.getenv("LANGSMITH_API_KEY")
-#     LANGSMITH_PROJECT = os.getenv("LANGSMITH_PROJECT", "rag_scale_test")
-#     LANGSMITH_ENDPOINT = os.getenv(
-#         "LANGSMITH_ENDPOINT", "https://api.smith.langchain.com"
-#     )
-
-
-# # Apply LangChain environment variables for automatic tracing
-# os.environ["LANGCHAIN_TRACING_V2"] = os.getenv("LANGSMITH_TRACING", "true")
-# os.environ["LANGCHAIN_API_KEY"] = os.getenv("LANGSMITH_API_KEY", "")
-# os.environ["LANGCHAIN_PROJECT"] = os.getenv("LANGSMITH_PROJECT", "rag_scale_test")
-# os.environ["LANGCHAIN_ENDPOINT"] = os.getenv(
-#     "LANGSMITH_ENDPOINT", "https://api.smith.langchain.com"
-# )
-
-# settings = Settings()
-
-
 import os
-from dotenv import load_dotenv
+from dotenv import load_dotenv, find_dotenv
 
-# Load environment variables
-load_dotenv()
+
+# --------------------------------------------------
+# LOAD ENVIRONMENT VARIABLES
+# --------------------------------------------------
+
+load_dotenv(find_dotenv(usecwd=True))
 
 
 class Settings:
-    # --- GEMINI EMBEDDINGS ---
-    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+    # --------------------------------------------------
+    # OPENAI LLM
+    # --------------------------------------------------
 
-    # --- VECTOR DB (QDRANT) ---
-    QDRANT_URL = os.getenv("QDRANT_URL")
-    QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
-    QDRANT_COLLECTION = "enterprise_rag"
+    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+    OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
 
-    # --- LLM (GROQ DIRECT) ---
-    GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-    GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    # --------------------------------------------------
+    # JINA EMBEDDINGS
+    # --------------------------------------------------
 
-    GROQ_FALLBACK_API_KEY = os.getenv("GROQ_FALLBACK_API_KEY")
+    JINA_API_KEY = os.getenv("JINA_API_KEY", "")
 
-    # --- OBSERVABILITY: LANGSMITH ---
-    LANGSMITH_TRACING = os.getenv("LANGSMITH_TRACING", "false")
-    LANGSMITH_API_KEY = os.getenv("LANGSMITH_API_KEY")
-    LANGSMITH_PROJECT = os.getenv("LANGSMITH_PROJECT", "rag_scale_test")
-    LANGSMITH_ENDPOINT = os.getenv(
-        "LANGSMITH_ENDPOINT", "https://api.smith.langchain.com"
+    JINA_EMBEDDING_MODEL = os.getenv(
+        "JINA_EMBEDDING_MODEL",
+        "jina-embeddings-v4",
     )
 
+    JINA_EMBEDDING_DIM = int(os.getenv("JINA_EMBEDDING_DIM", "768"))
 
-# Apply LangChain environment variables
-os.environ["LANGCHAIN_TRACING_V2"] = os.getenv("LANGSMITH_TRACING", "false")
-os.environ["LANGCHAIN_API_KEY"] = os.getenv("LANGSMITH_API_KEY", "")
-os.environ["LANGCHAIN_PROJECT"] = os.getenv("LANGSMITH_PROJECT", "rag_scale_test")
-os.environ["LANGCHAIN_ENDPOINT"] = os.getenv(
-    "LANGSMITH_ENDPOINT", "https://api.smith.langchain.com"
-)
+    # --------------------------------------------------
+    # VECTOR DATABASE - QDRANT
+    # --------------------------------------------------
 
+    QDRANT_URL = os.getenv("QDRANT_URL", "")
+    QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
+
+    QDRANT_COLLECTION = os.getenv(
+        "QDRANT_COLLECTION",
+        "enterprise_rag_jina",
+    )
+
+    # --------------------------------------------------
+    # RERANKING - JINA
+    # --------------------------------------------------
+
+    JINA_RERANKER_MODEL = os.getenv(
+        "JINA_RERANKER_MODEL",
+        "jina-reranker-v2-base-multilingual",
+    )
+
+    # --------------------------------------------------
+    # OBSERVABILITY - LANGSMITH
+    # --------------------------------------------------
+
+    LANGSMITH_TRACING = os.getenv(
+        "LANGSMITH_TRACING",
+        "false",
+    )
+
+    LANGSMITH_API_KEY = os.getenv("LANGSMITH_API_KEY", "")
+
+    LANGSMITH_PROJECT = os.getenv(
+        "LANGSMITH_PROJECT",
+        "production_agentic_rag",
+    )
+
+    LANGSMITH_ENDPOINT = os.getenv(
+        "LANGSMITH_ENDPOINT",
+        "https://api.smith.langchain.com",
+    )
+
+    # --------------------------------------------------
+    # LOGFIRE
+    # --------------------------------------------------
+
+    LOGFIRE_TOKEN = os.getenv("LOGFIRE_TOKEN", "")
+
+
+# --------------------------------------------------
+# INITIALIZE SETTINGS
+# --------------------------------------------------
 
 settings = Settings()
+
+
+# --------------------------------------------------
+# LANGCHAIN ENVIRONMENT CONFIGURATION
+# --------------------------------------------------
+
+os.environ["LANGCHAIN_TRACING_V2"] = settings.LANGSMITH_TRACING
+os.environ["LANGCHAIN_API_KEY"] = settings.LANGSMITH_API_KEY
+os.environ["LANGCHAIN_PROJECT"] = settings.LANGSMITH_PROJECT
+os.environ["LANGCHAIN_ENDPOINT"] = settings.LANGSMITH_ENDPOINT

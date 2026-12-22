@@ -1,102 +1,184 @@
 import time
+import requests
 import logfire
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+
 from app.config import settings
 
-BATCH_SIZE = 50
-_GEMINI_DIM = 3072
-_FALLBACK_DIM = 768  # all-mpnet-base-v2
 
-_active_model = None
-_model_type: str | None = None  # "gemini" or "fallback"
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
+BATCH_SIZE = 32
+MAX_RETRIES = 4
 
-# ── Model initialisation ───────────────────────────────────────────────────────
+JINA_API_URL = "https://api.jina.ai/v1/embeddings"
 
-def _probe_gemini():
-    """Try one embed call to verify Gemini is reachable. Returns model or None."""
-    try:
-        model = GoogleGenerativeAIEmbeddings(
-            model="models/gemini-embedding-2-preview",
-            google_api_key=settings.GEMINI_API_KEY,
-        )
-        model.embed_query("probe")
-        logfire.info("Gemini embeddings ready (gemini-embedding-2-preview, 3072-dim).")
-        return model
-    except Exception as e:
-        logfire.warning(f"Gemini probe failed: {e}. Will use sentence-transformers fallback.")
-        return None
+_session = requests.Session()
 
 
-def _load_fallback():
-    from sentence_transformers import SentenceTransformer
-    logfire.info("Loading sentence-transformers fallback (all-mpnet-base-v2, 768-dim).")
-    return SentenceTransformer("all-mpnet-base-v2")
+# --------------------------------------------------
+# VALIDATION
+# --------------------------------------------------
 
 
-def _init():
-    """Initialise embedding model once per process. Called lazily on first use."""
-    global _active_model, _model_type
-    if _active_model is not None:
-        return
+def _validate_configuration():
+    if not settings.JINA_API_KEY:
+        raise ValueError("JINA_API_KEY is missing from environment.")
 
-    gemini = _probe_gemini()
-    if gemini:
-        _active_model = gemini
-        _model_type = "gemini"
-    else:
-        _active_model = _load_fallback()
-        _model_type = "fallback"
+    if not settings.JINA_EMBEDDING_MODEL:
+        raise ValueError("JINA_EMBEDDING_MODEL is not configured.")
+
+    if settings.JINA_EMBEDDING_DIM <= 0:
+        raise ValueError("JINA_EMBEDDING_DIM must be positive.")
 
 
-# ── Public helpers ─────────────────────────────────────────────────────────────
+# --------------------------------------------------
+# CORE JINA API CALL
+# --------------------------------------------------
+
+
+def _request_embeddings(
+    texts: list[str],
+    task: str,
+) -> list[list[float]]:
+
+    _validate_configuration()
+
+    if not texts:
+        return []
+
+    payload = {
+        "model": settings.JINA_EMBEDDING_MODEL,
+        "input": texts,
+        "dimensions": settings.JINA_EMBEDDING_DIM,
+        "task": task,
+    }
+
+    headers = {
+        "Authorization": f"Bearer {settings.JINA_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = _session.post(
+                JINA_API_URL,
+                headers=headers,
+                json=payload,
+                timeout=(15, 90),
+            )
+
+            response.raise_for_status()
+
+            result = response.json()
+
+            data = result.get("data", [])
+
+            if len(data) != len(texts):
+                raise RuntimeError(
+                    f"Jina returned {len(data)} embeddings "
+                    f"for {len(texts)} input texts."
+                )
+
+            # Preserve the original input order.
+            data.sort(key=lambda item: item["index"])
+
+            embeddings = [item["embedding"] for item in data]
+
+            for index, vector in enumerate(embeddings):
+                if len(vector) != settings.JINA_EMBEDDING_DIM:
+                    raise RuntimeError(
+                        f"Unexpected embedding dimension at index {index}: "
+                        f"{len(vector)}; expected "
+                        f"{settings.JINA_EMBEDDING_DIM}."
+                    )
+
+            return embeddings
+
+        except requests.exceptions.HTTPError as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+
+            # Retry rate limits and temporary server failures.
+            if status_code in (429, 500, 502, 503, 504):
+                if attempt < MAX_RETRIES - 1:
+                    wait = 2**attempt
+
+                    logfire.warning(
+                        f"Jina API temporary error {status_code}. Retrying in {wait}s."
+                    )
+
+                    time.sleep(wait)
+                    continue
+
+            logfire.error(f"Jina API HTTP error: {exc}")
+            raise
+
+        except requests.exceptions.RequestException as exc:
+            if attempt < MAX_RETRIES - 1:
+                wait = 2**attempt
+
+                logfire.warning(f"Jina connection error: {exc}. Retrying in {wait}s.")
+
+                time.sleep(wait)
+                continue
+
+            logfire.error(f"Jina connection failed: {exc}")
+            raise
+
+    raise RuntimeError("Jina embedding request failed after retries.")
+
+
+# --------------------------------------------------
+# PUBLIC API
+# --------------------------------------------------
+
 
 def get_embedding_dim() -> int:
-    """Return the vector dimension for the active model. Call after _init()."""
-    _init()
-    return _GEMINI_DIM if _model_type == "gemini" else _FALLBACK_DIM
+    """Return configured Jina embedding dimension."""
+    _validate_configuration()
+    return settings.JINA_EMBEDDING_DIM
 
-
-# ── Batch embedding with retry ─────────────────────────────────────────────────
-
-def _embed_batch(batch: list[str]) -> list[list[float]]:
-    if _model_type == "gemini":
-        # Exponential backoff: 1 s → 2 s → 4 s → 8 s (4 attempts total)
-        for attempt in range(4):
-            try:
-                return _active_model.embed_documents(batch)
-            except Exception as e:
-                err = str(e).lower()
-                is_rate_limit = any(x in err for x in ("429", "rate", "quota", "resource_exhausted"))
-                if is_rate_limit and attempt < 3:
-                    wait = 2 ** attempt
-                    logfire.warning(
-                        f"Gemini rate limit hit — retrying in {wait}s "
-                        f"(attempt {attempt + 1}/4)."
-                    )
-                    time.sleep(wait)
-                else:
-                    logfire.error(f"Gemini embedding failed: {e}")
-                    raise
-        raise RuntimeError("Gemini rate limit persisted after 4 attempts.")
-    else:
-        return _active_model.encode(batch, show_progress_bar=False).tolist()
-
-
-# ── Public API (same signatures as before) ─────────────────────────────────────
 
 def embed_query(query: str) -> list[float]:
-    _init()
-    if _model_type == "gemini":
-        return _active_model.embed_query(query)
-    return _active_model.encode([query])[0].tolist()
+    """Generate query embedding using Jina retrieval.query task."""
+
+    if not query or not query.strip():
+        raise ValueError("Query cannot be empty.")
+
+    embeddings = _request_embeddings(
+        texts=[query],
+        task="retrieval.query",
+    )
+
+    return embeddings[0]
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
-    _init()
-    all_embeddings: list[list[float]] = []
-    for i in range(0, len(texts), BATCH_SIZE):
-        batch = texts[i : i + BATCH_SIZE]
-        with logfire.span("Embed batch", model=_model_type, start=i, size=len(batch)):
-            all_embeddings.extend(_embed_batch(batch))
+    """Generate document embeddings using Jina retrieval.passage task."""
+
+    if not texts:
+        return []
+
+    all_embeddings = []
+
+    for start in range(0, len(texts), BATCH_SIZE):
+        batch = texts[start : start + BATCH_SIZE]
+
+        with logfire.span(
+            "Jina Embedding Batch",
+            model=settings.JINA_EMBEDDING_MODEL,
+            start=start,
+            size=len(batch),
+        ):
+            batch_embeddings = _request_embeddings(
+                texts=batch,
+                task="retrieval.passage",
+            )
+
+            all_embeddings.extend(batch_embeddings)
+
+    if len(all_embeddings) != len(texts):
+        raise RuntimeError("Embedding count does not match input text count.")
+
     return all_embeddings
